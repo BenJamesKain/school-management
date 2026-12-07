@@ -10,6 +10,14 @@ import json
 from fpdf import FPDF  # Using fpdf2 instead of pdfkit
 from collections import defaultdict
 import os
+import pyotp
+import qrcode
+import base64
+
+def generate_otp_key():
+    # Generate a random base32 key for TOTP
+    return pyotp.random_base32()
+
 
 app = Flask(__name__)
 app.secret_key = 'your-secret-key-change-this-in-production'
@@ -54,6 +62,24 @@ def init_db():
             ALTER TABLE users
             ADD COLUMN phone TEXT NOT NULL DEFAULT ''
         """)
+
+    if 'totp_secret' not in columns:
+        cursor.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
+
+    if 'totp_enabled' not in columns:
+        cursor.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admin_totp (
+            username TEXT PRIMARY KEY,
+            secret TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    cursor.execute("PRAGMA table_info(admin_totp)")
+    admin_totp_columns = [column[1] for column in cursor.fetchall()]
+    if 'enabled' not in admin_totp_columns:
+        cursor.execute("ALTER TABLE admin_totp ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0")
 
     conn.commit()
 
@@ -170,8 +196,10 @@ def write_audit_log(action, status, user_id=None, target_user_id=None):
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
+        if 'user_id' not in session or session.get('2fa_verified') is not True:
             write_audit_log(f"unauthorized_access:{request.path}", 'failure')
+            if 'pending_2fa_id' in session:
+                return redirect(url_for('verify_2fa'))
             return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated_function
@@ -180,8 +208,10 @@ def login_required(f):
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
+        if 'user_id' not in session or session.get('2fa_verified') is not True:
             write_audit_log(f"unauthorized_access:{request.path}", 'failure')
+            if 'pending_2fa_id' in session:
+                return redirect(url_for('verify_2fa'))
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
             write_audit_log(f"unauthorized_access:{request.path}", 'failure', user_id=session.get('user_id'))
@@ -193,6 +223,29 @@ def admin_required(f):
 # Hash password
 def hash_password(password):
     return hashlib.sha256(password.encode()).hexdigest()
+
+def clear_pending_2fa():
+    for key in ('pending_2fa_id', 'pending_2fa_name', 'pending_2fa_role',
+                'pending_2fa_secret', 'pending_2fa_setup', 'pending_2fa_type',
+                'pending_2fa_username'):
+        session.pop(key, None)
+
+def begin_pending_2fa(account_type, account_id, name, role, secret, setup=False,
+                      username=None):
+    clear_pending_2fa()
+    session.pop('2fa_attempts', None)
+    session['pending_2fa_type'] = account_type
+    session['pending_2fa_id'] = account_id
+    session['pending_2fa_name'] = name
+    session['pending_2fa_role'] = role
+    session['pending_2fa_secret'] = secret
+    session['pending_2fa_setup'] = setup
+    if username is not None:
+        session['pending_2fa_username'] = username
+    session['2fa_verified'] = False
+    session.pop('user_id', None)
+    session.pop('role', None)
+    session.pop('name', None)
 
 # Get risk level for a student
 def get_student_risk_level(student_id):
@@ -308,53 +361,50 @@ def login():
         password = request.form['password']
         
         # Check for admin login
-        if email == 'Teacher1' and password == 'Admin!2024':
+        if email in ('Teacher1', 'Teacher2', 'Teacher3', 'Teacher4') and password == 'Admin!2024':
+            conn = sqlite3.connect('school.db')
+            cursor = conn.cursor()
+            cursor.execute('SELECT secret, enabled FROM admin_totp WHERE username = ?', (email,))
+            row = cursor.fetchone()
+            if row:
+                secret = row[0]
+                setup = not bool(row[1])
+            else:
+                secret = generate_otp_key()
+                cursor.execute(
+                    'INSERT INTO admin_totp (username, secret, enabled) VALUES (?, ?, 0)',
+                    (email, secret)
+                )
+                conn.commit()
+                setup = True
+            conn.close()
+
             session.pop('login_attempts', None)
-            session['user_id'] = 'admin'
-            session['role'] = 'admin'
-            session['name'] = 'Administrator'
-            write_audit_log('login', 'success', user_id='admin')
-            return redirect(url_for('admin_dashboard'))
-
-        if email == 'Teacher2' and password == 'Admin!2024':
-                    session.pop('login_attempts', None)
-                    session['user_id'] = 'admin'
-                    session['role'] = 'admin'
-                    session['name'] = 'Administrator'
-                    write_audit_log('login', 'success', user_id='admin')
-                    return redirect(url_for('admin_dashboard'))
-        
-        if email == 'Teacher3' and password == 'Admin!2024':
-                    session.pop('login_attempts', None)
-                    session['user_id'] = 'admin'
-                    session['role'] = 'admin'
-                    session['name'] = 'Administrator'
-                    write_audit_log('login', 'success', user_id='admin')
-                    return redirect(url_for('admin_dashboard'))
-
-        if email == 'Teacher4' and password == 'Admin!2024':
-                    session.pop('login_attempts', None)
-                    session['user_id'] = 'admin'
-                    session['role'] = 'admin'
-                    session['name'] = 'Administrator'
-                    write_audit_log('login', 'success', user_id='admin')
-                    return redirect(url_for('admin_dashboard'))
+            begin_pending_2fa(
+                'admin', 'admin', 'Administrator', 'admin', secret, setup,
+                username=email
+            )
+            return redirect(url_for('verify_2fa'))
         
         # Check for student login
         conn = sqlite3.connect('school.db')
         cursor = conn.cursor()
-        cursor.execute('SELECT id, name, password, role FROM users WHERE email = ?', (email,))
+        cursor.execute('SELECT id, name, password, role, totp_secret, totp_enabled FROM users WHERE email = ?', (email,))
         user = cursor.fetchone()
-        conn.close()
         
         if user and user[2] == hash_password(password):
             session.pop('login_attempts', None)
-            session['user_id'] = user[0]
-            session['role'] = user[3]
-            session['name'] = user[1]
-            write_audit_log('login', 'success', user_id=user[0])
-            return redirect(url_for('student_dashboard'))
+            secret = user[4]
+            setup = not bool(user[5]) or not secret
+            if not secret:
+                secret = generate_otp_key()
+                cursor.execute('UPDATE users SET totp_secret = ? WHERE id = ?', (secret, user[0]))
+                conn.commit()
+            conn.close()
+            begin_pending_2fa('student', user[0], user[1], user[3], secret, setup)
+            return redirect(url_for('verify_2fa'))
         else:
+            conn.close()
             attempts = session.get('login_attempts', 0) + 1
             session['login_attempts'] = attempts
 
@@ -368,6 +418,86 @@ def login():
                 write_audit_log('login', 'failure', user_id=user[0] if user else None)
                 flash(f'Invalid email or password. {remaining_tries} attempt(s) remaining.')
     return render_template('login.html')
+
+@app.route('/2fa/verify', methods=['GET', 'POST'])
+def verify_2fa():
+    if 'pending_2fa_id' not in session:
+        return redirect(url_for('login'))
+
+    secret = session['pending_2fa_secret']
+    setup = session.get('pending_2fa_setup', False)
+    account_name = session['pending_2fa_name']
+    if setup:
+        account_label = f"{account_name} ({session['pending_2fa_id']})"
+    else:
+        account_label = account_name
+
+    totp = pyotp.TOTP(secret)
+    provisioning_uri = totp.provisioning_uri(
+        name=account_label,
+        issuer_name='School Management System'
+    )
+    qr_image = qrcode.make(provisioning_uri)
+    qr_buffer = io.BytesIO()
+    qr_image.save(qr_buffer, format='PNG')
+    qr_data_uri = 'data:image/png;base64,' + base64.b64encode(qr_buffer.getvalue()).decode('ascii')
+
+    if request.method == 'POST':
+        code = request.form.get('code', '').strip().replace(' ', '')
+        account_id = session['pending_2fa_id']
+        if totp.verify(code, valid_window=1):
+            account_type = session['pending_2fa_type']
+            account_id = session['pending_2fa_id']
+            role = session['pending_2fa_role']
+            name = session['pending_2fa_name']
+            username = session.get('pending_2fa_username')
+
+            if account_type == 'student' and setup:
+                conn = sqlite3.connect('school.db')
+                conn.execute(
+                    'UPDATE users SET totp_secret = ?, totp_enabled = 1 WHERE id = ?',
+                    (secret, account_id)
+                )
+                conn.commit()
+                conn.close()
+            elif account_type == 'admin' and setup:
+                conn = sqlite3.connect('school.db')
+                conn.execute(
+                    'UPDATE admin_totp SET enabled = 1 WHERE username = ?',
+                    (username,)
+                )
+                conn.commit()
+                conn.close()
+
+            session.clear()
+            session['user_id'] = account_id
+            session['role'] = role
+            session['name'] = name
+            session['2fa_verified'] = True
+            session.pop('login_attempts', None)
+            write_audit_log('login', 'success', user_id=account_id)
+
+            if role == 'admin':
+                return redirect(url_for('admin_dashboard'))
+            return redirect(url_for('student_dashboard'))
+
+        session['2fa_attempts'] = session.get('2fa_attempts', 0) + 1
+        if session['2fa_attempts'] >= MAX_ATTEMPTS:
+            failed_account_id = session['pending_2fa_id']
+            clear_pending_2fa()
+            session.pop('2fa_attempts', None)
+            write_audit_log('login', 'failure', user_id=failed_account_id)
+            flash('Too many invalid 2FA codes. Please login again.')
+            return redirect(url_for('login'))
+        remaining = MAX_ATTEMPTS - session['2fa_attempts']
+        write_audit_log('2fa_verification', 'failure', user_id=account_id)
+        flash(f'Invalid authentication code. {remaining} attempt(s) remaining.')
+
+    return render_template(
+        '2fa_verify.html',
+        setup=setup,
+        qr_data_uri=qr_data_uri
+    )
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():

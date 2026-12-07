@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}Two-Factor Authentication - School Management System{% endblock %}
+
+{% block content %}
+<div style="display: flex; align-items: center; justify-content: center; min-height: 80vh;">
+    <div style="max-width: 400px; width: 100%;">
+        <div class="text-center">
+            <h1 style="font-size: 2.2rem; margin-bottom: 1.5rem; color: #667eea;">Two-Factor Authentication</h1>
+        </div>
+
+        {% if setup %}
+        <p style="margin-bottom: 1rem; color: #666; text-align: center;">
+            Scan this QR code with Google Authenticator, Microsoft Authenticator, or another TOTP app.
+        </p>
+        <div class="text-center" style="margin-bottom: 1.5rem;">
+            <img src="{{ qr_data_uri }}" alt="TOTP QR code" style="width: 220px; height: 220px;">
+        </div>
+        {% else %}
+        <p style="margin-bottom: 1.5rem; color: #666; text-align: center;">
+            Enter the 6-digit code from your authenticator app.
+        </p>
+        {% endif %}
+
+        <form method="POST" action="{{ url_for('verify_2fa') }}">
+            <div class="form-group">
+                <label for="code">Authentication code</label>
+                <input type="text" id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
+            </div>
+            <div class="text-center">
+                <button type="submit" class="btn" style="width: 100%;">Verify</button>
+            </div>
+        </form>
+
+        <div class="text-center mt-2">
+            <a href="{{ url_for('logout') }}" style="color: #667eea; text-decoration: none;">Cancel and return to login</a>
+        </div>
+    </div>
+</div>
+{% endblock %}
