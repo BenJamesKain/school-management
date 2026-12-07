@@ -3,4 +3,4 @@ openpyxl==3.1.2
 fpdf2==2.8.3 
 pyotp==2.8.0
 qrcode==7.4.2
-pillow==10.4.0
+pillow==12.3.0
