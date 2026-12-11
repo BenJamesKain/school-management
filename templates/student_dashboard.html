@@ -132,6 +132,7 @@
 <h3>My Contact Information</h3>
 
 <form method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
     <label>Address</label>
     <input type="text" name="address"

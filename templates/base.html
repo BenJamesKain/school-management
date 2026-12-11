@@ -245,7 +245,10 @@
                 {% else %}
                     <a href="{{ url_for('student_dashboard') }}">My Dashboard</a>
                 {% endif %}
-                <a href="{{ url_for('logout') }}">Logout</a>
+                <form method="POST" action="{{ url_for('logout') }}" style="display: inline;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" style="background: none; border: 0; color: #667eea; cursor: pointer; font: inherit; padding: 0.5rem 1rem; border-radius: 5px;">Logout</button>
+                </form>
             </div>
         </div>
     </div>

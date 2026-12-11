@@ -1,4 +1,5 @@
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, make_response
+from flask_wtf.csrf import CSRFProtect
 import sqlite3
 import hashlib
 from functools import wraps
@@ -20,7 +21,10 @@ def generate_otp_key():
 
 
 app = Flask(__name__)
-app.secret_key = 'your-secret-key-change-this-in-production'
+app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY')
+if not app.config['SECRET_KEY']:
+    raise RuntimeError('Set the FLASK_SECRET_KEY environment variable before starting the application.')
+csrf = CSRFProtect(app)
 
 # Database initialization
 def init_db():
@@ -600,15 +604,15 @@ def admin_dashboard():
             cursor = conn.cursor()
         
             # Update or insert grade
-            # INTENTIONALLY VULNERABLE: module_name comes from the Add/Update
-            # Student Data textbox and is inserted directly into this SQL query.
-
-            # You can do: ' OR '1'='1' --
-            # When this goes through, it says "Student data update failed", instead of
-            # "Student data updated successfully!"
+            # Previous vulnerability: module_name from the Add/Update Student
+            # Data form was inserted directly into this SQL query.
+            # Example input before the fix: ' OR '1'='1' --
+            # This caused "Student data update failed" instead of success.
+            # Fix: bind module_name as a parameter so SQL-looking input remains
+            # literal data and cannot change the query logic.
             cursor.execute(
-                f"SELECT id FROM grades WHERE student_id = ? AND module_name = '{module_name}' AND academic_year = ? AND semester = ?",
-                (student_id, academic_year, semester)
+                'SELECT id FROM grades WHERE student_id = ? AND module_name = ? AND academic_year = ? AND semester = ?',
+                (student_id, module_name, academic_year, semester)
             )
             existing_grade = cursor.fetchone()
         
@@ -1364,7 +1368,7 @@ def api_performance_evolution():
     
     return jsonify(result)
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
     if 'user_id' in session:
         write_audit_log('logout', 'success', user_id=session.get('user_id'))
