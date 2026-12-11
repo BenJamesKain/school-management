@@ -78,6 +78,7 @@
 <div class="card mb-2">
     <div class="card-header">Add/Update Student Data</div>
     <form method="POST" action="{{ url_for('admin_dashboard') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="grid">
             <div class="form-group">
                 <label for="student_id">Select Student</label>
