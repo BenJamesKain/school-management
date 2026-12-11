@@ -23,6 +23,7 @@
         {% endif %}
 
         <form method="POST" action="{{ url_for('verify_2fa') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="form-group">
                 <label for="code">Authentication code</label>
                 <input type="text" id="code" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus>
@@ -32,9 +33,10 @@
             </div>
         </form>
 
-        <div class="text-center mt-2">
-            <a href="{{ url_for('logout') }}" style="color: #667eea; text-decoration: none;">Cancel and return to login</a>
-        </div>
+        <form method="POST" action="{{ url_for('logout') }}" class="text-center mt-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" style="background: none; border: 0; color: #667eea; cursor: pointer; font: inherit;">Cancel and return to login</button>
+        </form>
     </div>
 </div>
 {% endblock %}

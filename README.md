@@ -48,12 +48,18 @@ A Flask-based web application for managing student grades and absences with role
    pip install -r requirements.txt
    ```
 
-3. **Run the application**:
+3. **Set a Flask session secret** (PowerShell):
+   ```powershell
+   $env:FLASK_SECRET_KEY = (& python -c "import secrets; print(secrets.token_hex(32))").Trim()
+   ```
+   Keep this value private and stable for the running application.
+
+4. **Run the application**:
    ```bash
    python app.py
    ```
 
-4. **Access the application**:
+5. **Access the application**:
    - Open your browser and go to `http://localhost:5000`
    - The application will automatically create the SQLite database on first run
    - Existing plaintext grades are encrypted when the database initializes
@@ -104,6 +110,7 @@ This class-project setup stores the encryption key alongside the encrypted grade
 - Session-based authentication
 - Role-based access control
 - SQL injection prevention with parameterized queries
+- CSRF protection on state-changing requests
 
 ## File Structure
 

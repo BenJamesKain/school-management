@@ -10,6 +10,7 @@
             <p style="font-size: 1.1rem; margin-bottom: 2rem; color: #666;">Please login to access your dashboard</p>
         </div>
     <form method="POST" action="{{ url_for('login') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label for="email">Email or Admin Username</label>
             <input type="text" id="email" name="email" required>
