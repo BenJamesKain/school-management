@@ -192,6 +192,26 @@ def write_audit_log(action, status, user_id=None, target_user_id=None):
     finally:
         conn.close()
 
+def check_suspicious_activity(user_id):
+    conn = sqlite3.connect('school.db')
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT COUNT(*) FROM audit_logs
+        WHERE user_id = ?
+        AND action = 'login'
+        AND status = 'failure'
+        AND timestamp >= datetime('now', '-10 minutes')
+    """, (user_id,))
+
+    failed_attempts = cursor.fetchone()[0]
+    conn.close()
+
+    if failed_attempts == 3:
+        write_audit_log('suspicious_activity', 'failure', user_id)
+        print("Security Alert: Multiple failed login attempts")
+
+
 # Login required decorator
 def login_required(f):
     @wraps(f)
@@ -204,6 +224,24 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
+def check_unauthorized_activity(user_id):
+    conn = sqlite3.connect('school.db')
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT COUNT(*) FROM audit_logs
+        WHERE user_id = ?
+        AND action LIKE 'unauthorized_access:%'
+        AND status = 'failure'
+        AND timestamp >= datetime('now', '-10 minutes')
+    """, (user_id,))
+
+    attempts = cursor.fetchone()[0]
+    conn.close()
+
+    if attempts == 3:
+        write_audit_log('suspicious_unauthorized_access', 'failure', user_id)
+        print("Security Alert: Repeated unauthorized access attempts")
 # Admin required decorator
 def admin_required(f):
     @wraps(f)
@@ -215,10 +253,11 @@ def admin_required(f):
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
             write_audit_log(f"unauthorized_access:{request.path}", 'failure', user_id=session.get('user_id'))
+            check_unauthorized_activity(session.get('user_id'))
             flash('Access denied. Admin privileges required.')
             return redirect(url_for('student_dashboard'))
         return f(*args, **kwargs)
-    return decorated_function
+    return decorated_function       
 
 # Hash password
 def hash_password(password):
@@ -408,6 +447,11 @@ def login():
             attempts = session.get('login_attempts', 0) + 1
             session['login_attempts'] = attempts
 
+            write_audit_log('login', 'failure', user_id=user[0] if user else None)
+
+            if user:
+                check_suspicious_activity(user[0])
+
             if attempts >= MAX_ATTEMPTS:
                 lockout_end = datetime.now() + timedelta(minutes=LOCKOUT_MINUTES)
                 session['lockout_until'] = lockout_end.isoformat()
@@ -415,7 +459,6 @@ def login():
                 flash(f'Account locked for {LOCKOUT_MINUTES} minutes due to too many failed attempts.')
             else:
                 remaining_tries = MAX_ATTEMPTS - attempts
-                write_audit_log('login', 'failure', user_id=user[0] if user else None)
                 flash(f'Invalid email or password. {remaining_tries} attempt(s) remaining.')
     return render_template('login.html')
 
@@ -542,8 +585,10 @@ def admin_dashboard():
         try:
             grade_value = float(grade)
             if not 0 <= grade_value <= 20:
+                write_audit_log("Invalid grade submission", "failure")
                 return "Error: Grade must be between 0 and 20.", 400
         except (ValueError, TypeError):
+            write_audit_log("Invalid grade submission", "failure")
             return "Error: Grade must be a valid number.", 400
         absences = request.form['absences']
         teacher_name = request.form.get('teacher_name', '')
