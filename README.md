@@ -33,7 +33,7 @@ A Flask-based web application for managing student grades and absences with role
 
 ### Tables
 1. **users** (id, name, email, password, role)
-2. **grades** (id, student_id, module_name, grade, teacher_name, academic_year)
+2. **grades** (id, student_id, module_name, encrypted grade, teacher_name, academic_year)
 3. **absences** (id, student_id, count, total_hours)
 4. **classes** (id, name, academic_year, teacher_name)
 5. **student_class** (id, student_id, class_id)
@@ -56,6 +56,11 @@ A Flask-based web application for managing student grades and absences with role
 4. **Access the application**:
    - Open your browser and go to `http://localhost:5000`
    - The application will automatically create the SQLite database on first run
+   - Existing plaintext grades are encrypted when the database initializes
+   - A 256-bit AES-GCM key is generated once and stored in the `grade_encryption_keys` table
+   - Keep `school.db` intact to retain the key and continue decrypting grades
+
+This class-project setup stores the encryption key alongside the encrypted grades in the same database, so it is not protection against someone who can access that database.
 
 ## Usage
 
@@ -95,6 +100,7 @@ A Flask-based web application for managing student grades and absences with role
 ## Security Features
 
 - Password hashing using SHA-256
+- Student grades encrypted at rest with AES-GCM; decryption uses the key stored in the database
 - Session-based authentication
 - Role-based access control
 - SQL injection prevention with parameterized queries

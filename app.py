@@ -13,6 +13,149 @@ import os
 import pyotp
 import qrcode
 import base64
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+
+GRADE_ENCRYPTION_AAD = b"school-management:student-grade:v1"
+
+def _grade_cipher():
+    conn = sqlite3.connect('school.db')
+    try:
+        # See if the encryption key is already stored in the db
+        row = conn.execute(
+            'SELECT encryption_key FROM grade_encryption_keys WHERE id = 1'
+        ).fetchone()
+    except sqlite3.Error as error:
+        raise RuntimeError(
+            "Grade encryption key is not initialized; run init_db() first."
+        ) from error
+    finally:
+        conn.close()
+
+    if row is None:
+        raise RuntimeError(
+            "Grade encryption key is missing; run init_db() first."
+        )
+
+    key = row[0]
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise RuntimeError("Stored grade encryption key must be exactly 32 bytes.")
+    return AESGCM(key)
+
+def _initialize_grade_encryption_key(cursor):
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS grade_encryption_keys (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            encryption_key BLOB NOT NULL CHECK (length(encryption_key) = 32)
+        )
+    ''')
+    cursor.execute(
+        'SELECT encryption_key FROM grade_encryption_keys WHERE id = 1'
+    )
+    row = cursor.fetchone()
+    if row is not None:
+        key = row[0]
+        if not isinstance(key, bytes) or len(key) != 32:
+            raise RuntimeError("Stored grade encryption key must be exactly 32 bytes.")
+        return
+
+    key = AESGCM.generate_key(bit_length=256)
+
+    cursor.execute(
+        'INSERT INTO grade_encryption_keys (id, encryption_key) VALUES (1, ?)',
+        (key,)
+    )
+
+
+def encrypt_grade(grade, cipher=None):
+    if cipher is None:
+        cipher = _grade_cipher()
+    nonce = os.urandom(12)
+    encrypted_grade = cipher.encrypt(
+        nonce, str(float(grade)).encode('ascii'), GRADE_ENCRYPTION_AAD
+    )
+    return nonce + encrypted_grade
+
+
+def decrypt_grade(encrypted_grade, cipher=None):
+    if not isinstance(encrypted_grade, (bytes, bytearray, memoryview)):
+        raise ValueError("Grade is not stored as encrypted data.")
+
+    encrypted_grade = bytes(encrypted_grade)
+    if len(encrypted_grade) < 28:
+        raise ValueError("Grade ciphertext is incomplete.")
+
+    nonce = encrypted_grade[:12]
+    ciphertext = encrypted_grade[12:]
+
+    if cipher is None:
+        cipher = _grade_cipher()
+    try:
+        plaintext = cipher.decrypt(nonce, ciphertext, GRADE_ENCRYPTION_AAD)
+    except InvalidTag as error:
+        raise ValueError("Grade ciphertext authentication failed.") from error
+
+    try:
+        return float(plaintext.decode('ascii'))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError("Decrypted grade is not a valid number.") from error
+
+
+# If there are any plaintext grades in the database, encrypt them
+def _migrate_plaintext_grades(cursor):
+    cipher = _grade_cipher()
+    cursor.execute(
+        "SELECT id, grade FROM grades WHERE typeof(grade) IN ('integer', 'real', 'text')"
+    )
+    for grade_id, stored_grade in cursor.fetchall():
+        cursor.execute(
+            "UPDATE grades SET grade = ? WHERE id = ?",
+            (encrypt_grade(stored_grade, cipher), grade_id)
+        )
+
+
+def _decrypt_grade_rows(rows, grade_index):
+    decrypted_rows = []
+    cipher = None
+    for row in rows:
+        if row[grade_index] is None:
+            decrypted_rows.append(row)
+            continue
+        if cipher is None:
+            cipher = _grade_cipher()
+        decrypted_rows.append(
+            row[:grade_index] + (decrypt_grade(row[grade_index], cipher),) +
+            row[grade_index + 1:]
+        )
+    return decrypted_rows
+
+
+def _average_grade_values(grades):
+    return sum(grades) / len(grades) if grades else None
+
+
+def _performance_evolution(grade_rows):
+    periods = {}
+    for year, semester, grade in grade_rows:
+        period = (year, semester)
+        values = periods.setdefault(period, [])
+        values.append(grade)
+
+    result = []
+    for (year, semester), grades in sorted(
+            periods.items(),
+            key=lambda item: (
+                item[0][0] is not None, item[0][0] or '',
+                item[0][1] is not None, item[0][1] or ''
+            )):
+        result.append({
+            'period': f"{year} S{semester}",
+            'avg_grade': round(_average_grade_values(grades), 2),
+            'success_rate': round(
+                sum(grade >= 10 for grade in grades) / len(grades) * 100, 1
+            )
+        })
+    return result
 
 def generate_otp_key():
     # Generate a random base32 key for TOTP
@@ -113,6 +256,10 @@ def init_db():
         )
     ''')
     print("Created grades table")
+    _initialize_grade_encryption_key(cursor)
+    conn.commit()
+    _grade_cipher()
+    _migrate_plaintext_grades(cursor)
     
     # Create absences table
     cursor.execute('''
@@ -247,16 +394,17 @@ def begin_pending_2fa(account_type, account_id, name, role, secret, setup=False,
     session.pop('role', None)
     session.pop('name', None)
 
+
+
 # Get risk level for a student
 def get_student_risk_level(student_id):
     conn = sqlite3.connect('school.db')
     cursor = conn.cursor()
     
     # Get student's average grade
-    cursor.execute('''
-        SELECT AVG(grade) FROM grades WHERE student_id = ?
-    ''', (student_id,))
-    avg_grade = cursor.fetchone()[0] or 0
+    cursor.execute('SELECT grade FROM grades WHERE student_id = ?', (student_id,))
+    grades = [decrypt_grade(row[0]) for row in cursor.fetchall()]
+    avg_grade = _average_grade_values(grades) or 0
     
     # Get student's total absences across all modules
     cursor.execute('SELECT SUM(count) FROM absences WHERE student_id = ?', (student_id,))
@@ -284,18 +432,24 @@ def get_student_ranking(student_id):
     cursor = conn.cursor()
     
     # Get all students with their average grades
-    cursor.execute('''
-        SELECT u.id, u.name, AVG(g.grade) as avg_grade
-        FROM users u
-        LEFT JOIN grades g ON u.id = g.student_id
-        WHERE u.role = 'student'
-        GROUP BY u.id, u.name
-        ORDER BY avg_grade DESC
-    ''')
-    
+    cursor.execute("SELECT id, name FROM users WHERE role = 'student'")
     students = cursor.fetchall()
+    cursor.execute('SELECT student_id, grade FROM grades')
+    grade_rows = _decrypt_grade_rows(cursor.fetchall(), 1)
     conn.close()
-    
+
+    grades_by_student = {}
+    for sid, grade in grade_rows:
+        grades_by_student.setdefault(sid, []).append(grade)
+    students = [
+        (sid, name, _average_grade_values(grades_by_student.get(sid, [])))
+        for sid, name in students
+    ]
+    students.sort(
+        key=lambda student: (student[2] is not None, student[2] or 0),
+        reverse=True
+    )
+
     # Find student's position
     for i, (sid, name, avg_grade) in enumerate(students, 1):
         if sid == student_id:
@@ -309,30 +463,13 @@ def get_student_evolution(student_id):
     cursor = conn.cursor()
     
     # Get student's grades across semesters
-    cursor.execute('''
-        SELECT academic_year, semester, AVG(grade) as avg_grade,
-               COUNT(CASE WHEN grade >= 10 THEN 1 END) as passed,
-               COUNT(*) as total
-        FROM grades
-        WHERE student_id = ?
-        GROUP BY academic_year, semester
-        ORDER BY academic_year, semester
-    ''', (student_id,))
-    
-    evolution_data = cursor.fetchall()
+    cursor.execute(
+        'SELECT academic_year, semester, grade FROM grades WHERE student_id = ?',
+        (student_id,)
+    )
+    evolution_data = _performance_evolution(_decrypt_grade_rows(cursor.fetchall(), 2))
     conn.close()
-    
-    # Process data for visualization
-    result = []
-    for year, semester, avg_grade, passed, total in evolution_data:
-        success_rate = (passed / total * 100) if total > 0 else 0
-        result.append({
-            'period': f"{year} S{semester}",
-            'avg_grade': round(avg_grade, 2) if avg_grade else 0,
-            'success_rate': round(success_rate, 1)
-        })
-    
-    return result
+    return evolution_data
 
 # Routes
 @app.route('/')
@@ -572,13 +709,13 @@ def admin_dashboard():
                     UPDATE grades 
                     SET grade = ?, teacher_name = ? 
                     WHERE student_id = ? AND module_name = ? AND academic_year = ? AND semester = ?
-                ''', (grade, teacher_name, student_id, module_name, academic_year, semester))
+                ''', (encrypt_grade(grade_value), teacher_name, student_id, module_name, academic_year, semester))
             else:
                 cursor.execute('''
                     INSERT INTO grades 
                     (student_id, module_name, grade, teacher_name, academic_year, semester) 
                     VALUES (?, ?, ?, ?, ?, ?)
-                ''', (student_id, module_name, grade, teacher_name, academic_year, semester))
+                ''', (student_id, module_name, encrypt_grade(grade_value), teacher_name, academic_year, semester))
         
             # Update or insert module-specific absences
             cursor.execute('''
@@ -673,7 +810,7 @@ def admin_dashboard():
     
     try:
         cursor.execute(query, params)
-        students_data = cursor.fetchall()
+        students_data = _decrypt_grade_rows(cursor.fetchall(), 4)
         
         # Get unique values for filters
         cursor.execute('SELECT DISTINCT academic_year FROM grades WHERE academic_year IS NOT NULL')
@@ -772,7 +909,7 @@ def student_dashboard():
         WHERE g.student_id = ? 
         ORDER BY g.academic_year, g.semester, g.module_name
     ''', (session['user_id'],))
-    grades = cursor.fetchall()
+    grades = _decrypt_grade_rows(cursor.fetchall(), 1)
 
     # Change address or phone number
     if request.method == 'POST':
@@ -837,59 +974,50 @@ def analytics():
     conn = sqlite3.connect('school.db')
     cursor = conn.cursor()
     
-    # Get overall statistics
     cursor.execute('SELECT COUNT(*) FROM users WHERE role = "student"')
     total_students = cursor.fetchone()[0]
-    
-    cursor.execute('SELECT AVG(grade) FROM grades')
-    overall_avg = cursor.fetchone()[0] or 0
-    
-    cursor.execute('SELECT COUNT(*) FROM grades WHERE grade < 10')
-    failed_modules = cursor.fetchone()[0]
-    
-    cursor.execute('SELECT COUNT(*) FROM grades')
-    total_modules = cursor.fetchone()[0]
-    
-    # Get students at risk (with only unique student names and total absences across all modules)
+
+    cursor.execute('SELECT grade FROM grades')
+    all_grades = [row[0] for row in _decrypt_grade_rows(cursor.fetchall(), 0)]
+    overall_avg = _average_grade_values(all_grades) or 0
+    failed_modules = sum(grade < 10 for grade in all_grades)
+    total_modules = len(all_grades)
+
     cursor.execute('''
-        SELECT u.name, AVG(g.grade) as avg_grade,
-        (SELECT SUM(count) FROM absences WHERE student_id = u.id) as absences
+        SELECT u.id, u.name,
+               (SELECT SUM(count) FROM absences WHERE student_id = u.id) as absences
         FROM users u
-        LEFT JOIN grades g ON u.id = g.student_id
         WHERE u.role = 'student'
-        GROUP BY u.id, u.name
-        HAVING avg_grade < 10 OR absences > 10
     ''')
-    at_risk_students = cursor.fetchall()
-    
-    # Get module performance
-    cursor.execute('''
-        SELECT module_name, AVG(grade) as avg_grade, COUNT(*) as student_count
-        FROM grades
-        GROUP BY module_name
-        ORDER BY avg_grade DESC
-    ''')
-    module_performance = cursor.fetchall()
-    
-    # Get performance evolution by semester
-    cursor.execute('''
-        SELECT academic_year, semester, 
-               AVG(grade) as avg_grade,
-               COUNT(CASE WHEN grade >= 10 THEN 1 END) as passed,
-               COUNT(*) as total
-        FROM grades
-        GROUP BY academic_year, semester
-        ORDER BY academic_year, semester
-    ''')
-    
-    performance_evolution = []
-    for year, semester, avg_grade, passed, total in cursor.fetchall():
-        success_rate = (passed / total * 100) if total > 0 else 0
-        performance_evolution.append({
-            'period': f"{year} S{semester}",
-            'avg_grade': round(avg_grade, 2) if avg_grade else 0,
-            'success_rate': round(success_rate, 1)
-        })
+    students = cursor.fetchall()
+    cursor.execute('SELECT student_id, grade FROM grades')
+    student_grade_rows = _decrypt_grade_rows(cursor.fetchall(), 1)
+    grades_by_student = {}
+    for student_id, grade in student_grade_rows:
+        grades_by_student.setdefault(student_id, []).append(grade)
+
+    at_risk_students = []
+    for student_id, name, absences in students:
+        student_average = _average_grade_values(grades_by_student.get(student_id, []))
+        if ((student_average is not None and student_average < 10) or
+                (absences is not None and absences > 10)):
+            at_risk_students.append((name, student_average, absences))
+
+    cursor.execute('SELECT module_name, grade FROM grades')
+    module_grade_rows = _decrypt_grade_rows(cursor.fetchall(), 1)
+    grades_by_module = {}
+    for module_name, grade in module_grade_rows:
+        grades_by_module.setdefault(module_name, []).append(grade)
+    module_performance = [
+        (module_name, _average_grade_values(grades), len(grades))
+        for module_name, grades in grades_by_module.items()
+    ]
+    module_performance.sort(key=lambda item: item[1], reverse=True)
+
+    cursor.execute('SELECT academic_year, semester, grade FROM grades')
+    performance_evolution = _performance_evolution(
+        _decrypt_grade_rows(cursor.fetchall(), 2)
+    )
     
     conn.close()
     
@@ -927,7 +1055,7 @@ def export_data():
             # Get data using cursor instead of pandas
             cursor = conn.cursor()
             cursor.execute(query)
-            data = cursor.fetchall()
+            data = _decrypt_grade_rows(cursor.fetchall(), 3)
             
             # Process data manually
             processed_data = []
@@ -1014,43 +1142,52 @@ def export_data():
                 WHERE u.role = 'student'
                 ORDER BY u.name, g.academic_year, g.semester, g.module_name
             ''')
-            student_data = cursor.fetchall()
+            student_data = _decrypt_grade_rows(cursor.fetchall(), 3)
             
             # Get overall statistics
             cursor.execute('SELECT COUNT(*) FROM users WHERE role = "student"')
             total_students = cursor.fetchone()[0]
             
-            cursor.execute('SELECT AVG(grade) FROM grades')
-            overall_avg = cursor.fetchone()[0] or 0
-            
-            cursor.execute('SELECT COUNT(*) FROM grades WHERE grade < 10')
-            failed_modules = cursor.fetchone()[0]
-            
-            cursor.execute('SELECT COUNT(*) FROM grades')
-            total_modules = cursor.fetchone()[0]
+            cursor.execute('SELECT grade FROM grades')
+            all_grades = [row[0] for row in _decrypt_grade_rows(cursor.fetchall(), 0)]
+            overall_avg = _average_grade_values(all_grades) or 0
+            failed_modules = sum(grade < 10 for grade in all_grades)
+            total_modules = len(all_grades)
             
             success_rate = ((total_modules - failed_modules) / total_modules * 100) if total_modules > 0 else 0
             
             # Get at-risk students for the report
             cursor.execute('''
-                SELECT u.name, AVG(g.grade) as avg_grade,
-                (SELECT SUM(count) FROM absences WHERE student_id = u.id) as absences
+                SELECT u.id, u.name,
+                       (SELECT SUM(count) FROM absences WHERE student_id = u.id)
                 FROM users u
-                LEFT JOIN grades g ON u.id = g.student_id
                 WHERE u.role = 'student'
-                GROUP BY u.id, u.name
-                HAVING avg_grade < 10 OR absences > 10
             ''')
-            at_risk_students = cursor.fetchall()
-            
-            # Get module performance
-            cursor.execute('''
-                SELECT module_name, AVG(grade) as avg_grade, COUNT(*) as student_count
-                FROM grades
-                GROUP BY module_name
-                ORDER BY avg_grade DESC
-            ''')
-            module_performance = cursor.fetchall()
+            students = cursor.fetchall()
+            cursor.execute('SELECT student_id, grade FROM grades')
+            student_grade_rows = _decrypt_grade_rows(cursor.fetchall(), 1)
+            grades_by_student = {}
+            for student_id, grade in student_grade_rows:
+                grades_by_student.setdefault(student_id, []).append(grade)
+            at_risk_students = []
+            for student_id, name, absences in students:
+                student_average = _average_grade_values(
+                    grades_by_student.get(student_id, [])
+                )
+                if ((student_average is not None and student_average < 10) or
+                        (absences is not None and absences > 10)):
+                    at_risk_students.append((name, student_average, absences))
+
+            cursor.execute('SELECT module_name, grade FROM grades')
+            module_grade_rows = _decrypt_grade_rows(cursor.fetchall(), 1)
+            grades_by_module = {}
+            for module_name, grade in module_grade_rows:
+                grades_by_module.setdefault(module_name, []).append(grade)
+            module_performance = [
+                (module_name, _average_grade_values(grades), len(grades))
+                for module_name, grades in grades_by_module.items()
+            ]
+            module_performance.sort(key=lambda item: item[1], reverse=True)
             
             conn.close()
             
@@ -1211,6 +1348,7 @@ def export_data():
         ''')
         
         data = cursor.fetchall()
+        data = _decrypt_grade_rows(data, 3)
         conn.close()
         
         # Create CSV in memory with improved formatting
@@ -1277,16 +1415,7 @@ def export_data():
 @admin_required
 def api_student_risk(student_id):
     risk_level = get_student_risk_level(student_id)
-    ranking, total_students, avg_grade = get_student_ranking(student_id)
-    evolution_data = get_student_evolution(student_id)
-    
-    return jsonify({
-        'risk_level': risk_level,
-        'ranking': ranking,
-        'total_students': total_students,
-        'avg_grade': avg_grade,
-        'evolution_data': evolution_data
-    })
+    return jsonify({'risk_level': risk_level})
 
 @app.route('/api/performance_evolution')
 @admin_required
@@ -1294,30 +1423,15 @@ def api_performance_evolution():
     conn = sqlite3.connect('school.db')
     cursor = conn.cursor()
     
-    # Get performance evolution by semester
     cursor.execute('''
-        SELECT academic_year, semester, 
-               AVG(grade) as avg_grade,
-               COUNT(CASE WHEN grade >= 10 THEN 1 END) as passed,
-               COUNT(*) as total
+        SELECT academic_year, semester, grade
         FROM grades
-        GROUP BY academic_year, semester
-        ORDER BY academic_year, semester
     ''')
-    
-    performance_data = cursor.fetchall()
+    performance_data = _performance_evolution(
+        _decrypt_grade_rows(cursor.fetchall(), 2)
+    )
     conn.close()
-    
-    result = []
-    for year, semester, avg_grade, passed, total in performance_data:
-        success_rate = (passed / total * 100) if total > 0 else 0
-        result.append({
-            'period': f"{year} S{semester}",
-            'avg_grade': round(avg_grade, 2) if avg_grade else 0,
-            'success_rate': round(success_rate, 1)
-        })
-    
-    return jsonify(result)
+    return jsonify(performance_data)
 
 @app.route('/logout')
 def logout():
