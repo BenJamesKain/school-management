@@ -6,7 +6,8 @@ from functools import wraps
 # import pandas as pd  # Removed due to Python 3.13 compatibility issues
 import io
 import csv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import secrets
 import json
 from fpdf import FPDF  # Using fpdf2 instead of pdfkit
 from collections import defaultdict
@@ -169,6 +170,53 @@ if not app.config['SECRET_KEY']:
     raise RuntimeError('Set the FLASK_SECRET_KEY environment variable before starting the application.')
 csrf = CSRFProtect(app)
 
+# Idle timout
+
+SESSION_INACTIVITY_MINUTES = float(os.environ.get('SESSION_INACTIVITY_MINUTES', '15'))
+SESSION_ABSOLUTE_HOURS = float(os.environ.get('SESSION_ABSOLUTE_HOURS', '8'))
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.environ.get('SESSION_COOKIE_SECURE', '0') == '1',
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=SESSION_INACTIVITY_MINUTES),
+)
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+def _hash_sid(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()
+
+def create_user_session(user_id, role):
+    sid = secrets.token_urlsafe(32)
+    now = _utcnow().isoformat()
+    conn = sqlite3.connect('school.db')
+    try:
+        conn.execute(
+            'INSERT INTO user_sessions (session_hash, user_id, role, created_at, last_activity) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (_hash_sid(sid), str(user_id), role, now, now)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return sid
+
+def revoke_user_session(sid, reason):
+    if not sid:
+        return
+    conn = sqlite3.connect('school.db')
+    try:
+        conn.execute(
+            'UPDATE user_sessions SET revoked_at = ?, revoke_reason = ? '
+            'WHERE session_hash = ? AND revoked_at IS NULL',
+            (_utcnow().isoformat(), reason, _hash_sid(sid))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 # Database initialization
 def init_db():
     print("Initializing database...")
@@ -227,6 +275,18 @@ def init_db():
     admin_totp_columns = [column[1] for column in cursor.fetchall()]
     if 'enabled' not in admin_totp_columns:
         cursor.execute("ALTER TABLE admin_totp ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            session_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_activity TEXT NOT NULL,
+            revoked_at TEXT,
+            revoke_reason TEXT
+        )
+    """)
 
     conn.commit()
 
@@ -362,6 +422,66 @@ def check_suspicious_activity(user_id):
         write_audit_log('suspicious_activity', 'failure', user_id)
         print("Security Alert: Multiple failed login attempts")
 
+def _end_invalid_session(action, reason):
+    """Log, clear the cookie session, and send the user back to login."""
+    user_id = session.get('user_id')
+    revoke_user_session(session.get('sid'), reason)
+    write_audit_log(action, 'failure', user_id=user_id)
+    session.clear()
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'Session is no longer valid'}), 401
+    flash('Your session has ended. Please log in again.')
+    return redirect(url_for('login'))
+
+@app.before_request
+def enforce_session_validity():
+    if request.endpoint == 'static' or 'user_id' not in session:
+        return None
+
+    sid = session.get('sid')
+    if not sid:
+        return _end_invalid_session('invalid_session', 'missing_session_id')
+
+    conn = sqlite3.connect('school.db')
+    try:
+        row = conn.execute(
+            'SELECT user_id, role, created_at, last_activity, revoked_at '
+            'FROM user_sessions WHERE session_hash = ?',
+            (_hash_sid(sid),)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    _, role, created_at, last_activity, revoked_at = row
+    if revoked_at:
+        # Someone is replaying a session that was already logged out/expired
+        return _end_invalid_session('revoked_session_reuse', 'revoked_session_reuse')
+
+    now = _utcnow()
+    if now - datetime.fromisoformat(last_activity) > timedelta(minutes=SESSION_INACTIVITY_MINUTES):
+        return _end_invalid_session('session_expired', 'inactivity_timeout')
+    if now - datetime.fromisoformat(created_at) > timedelta(hours=SESSION_ABSOLUTE_HOURS):
+        return _end_invalid_session('session_expired', 'absolute_timeout')
+
+    conn = sqlite3.connect('school.db')
+    try:
+        conn.execute(
+            'UPDATE user_sessions SET last_activity = ? WHERE session_hash = ?',
+            (now.isoformat(), _hash_sid(sid))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    session['role'] = role
+    session.permanent = True
+    return None
+
+@app.after_request
+def add_session_security_headers(response):
+    if 'user_id' in session:
+        response.headers['Cache-Control'] = 'no-store, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+    return response
 
 # Login required decorator
 def login_required(f):
@@ -422,6 +542,8 @@ def clear_pending_2fa():
 
 def begin_pending_2fa(account_type, account_id, name, role, secret, setup=False,
                       username=None):
+    revoke_user_session(session.get('sid'), 'superseded_by_new_login')
+    session.pop('sid', None)
     clear_pending_2fa()
     session.pop('2fa_attempts', None)
     session['pending_2fa_type'] = account_type
@@ -654,6 +776,8 @@ def verify_2fa():
                 conn.close()
 
             session.clear()
+            session['sid'] = create_user_session(account_id, role)
+            session.permanent = True
             session['user_id'] = account_id
             session['role'] = role
             session['name'] = name
@@ -1486,6 +1610,7 @@ def api_performance_evolution():
 def logout():
     if 'user_id' in session:
         write_audit_log('logout', 'success', user_id=session.get('user_id'))
+        revoke_user_session(session.get('sid'), 'logout')
     session.clear()
     return redirect(url_for('login'))
 
